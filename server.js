@@ -15,27 +15,60 @@ const facilitatorClient = new OKXFacilitatorClient({
   passphrase: process.env.OKX_PASSPHRASE || "",
 });
 
-const resourceServer = new x402ResourceServer(facilitatorClient);
-resourceServer.register(NETWORK, new ExactEvmScheme());
-
-// --- 本地种入 supported kinds(绕过 facilitator /supported 初始化依赖) ---
-// 结构对齐 SDK initialize(): supportedResponsesMap / facilitatorClientsMap
-function seedKinds(server, network, scheme, facilitator) {
-  const supported = {
-    kinds: [{ x402Version: 2, network, scheme }],
-  };
-  server.supportedResponsesMap = new Map([
-    [2, new Map([[network, new Map([[scheme, supported]])]])],
-  ]);
-  server.facilitatorClientsMap = new Map([
-    [2, new Map([[network, new Map([[scheme, facilitator]])]])],
-  ]);
-}
-seedKinds(resourceServer, NETWORK, "exact", facilitatorClient);
-// initialize() 会清空上面种入的 Map 再去拉 facilitator;测试期直接空转
-resourceServer.initialize = async () => {};
-
 const app = express();
+
+// ---------- 本地 facilitator(无 OKX key 时的独立验证模式;签名验证纯密码学,零 gas) ----------
+import { verifyTypedData } from "viem";
+
+function localFacilitatorStub(okxFacilitator) {
+  return {
+    // 兼容 SDK:有 key 用真 facilitator 的 /supported,没有则声明本地能力
+    async getSupported() {
+      if (process.env.OKX_API_KEY) {
+        try { return await okxFacilitator.getSupported(); } catch { /* fallthrough */ }
+      }
+      return { kinds: [{ x402Version: 2, network: NETWORK, scheme: "exact" }] };
+    },
+    async verify(payload, requirements) {
+      if (process.env.OKX_API_KEY) {
+        try { return await okxFacilitator.verify(payload, requirements); } catch { /* fallthrough to local */ }
+      }
+      try {
+        const acc = requirements.accepts?.[0] || payload.accepted;
+        const auth = payload.payload?.authorization ?? payload.payload;
+        const sig = payload.payload?.signature;
+        const domain = { name: acc.extra.name, version: acc.extra.version, chainId: Number(acc.network.split(":")[1]), verifyingContract: acc.asset };
+        const types = { TransferWithAuthorization: [
+          { name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" },
+          { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" },
+        ]};
+        const now = BigInt(Math.floor(Date.now() / 1000));
+        const valid = await verifyTypedData({ address: auth.from, domain, types, primaryType: "TransferWithAuthorization", message: auth, signature: sig });
+        const timeOk = now >= BigInt(auth.validAfter) && now <= BigInt(auth.validBefore);
+        const amountOk = BigInt(auth.value) === BigInt(acc.amount);
+        const payeeOk = auth.to.toLowerCase() === acc.payTo.toLowerCase();
+        if (valid && timeOk && amountOk && payeeOk) { console.log("[local-verify] PASS payer=" + auth.from + " value=" + auth.value); return { isValid: true, payer: auth.from, invalidReason: null }; }
+        console.log("[local-verify] FAIL", valid, timeOk, amountOk, payeeOk);
+        return { isValid: false, invalidReason: !valid ? "invalid_signature" : !timeOk ? "expired" : !amountOk ? "amount_mismatch" : "payee_mismatch", payer: auth.from };
+      } catch (e) {
+        return { isValid: false, invalidReason: "verify_error:" + String(e.message).slice(0, 80) };
+      }
+    },
+    async settle(payload, requirements) {
+      if (process.env.OKX_API_KEY) {
+        try { return await okxFacilitator.settle(payload, requirements); } catch { /* fallthrough */ }
+      }
+      // 本地模式:验证通过,但链上广播需要 gas——无 gas 时明确报错而非假成功
+      const v = await this.verify(payload, requirements);
+      if (!v.isValid) return { success: false, errorReason: v.invalidReason || "invalid", payer: v.payer };
+      return { success: false, errorReason: "settle_pending_gas: verify passed; on-chain broadcast needs facilitator key/gas (set OKX_API_KEY or fund settle key)", payer: v.payer };
+    },
+  };
+}
+const facilitatorForServer = localFacilitatorStub(facilitatorClient);
+
+const resourceServer = new x402ResourceServer(facilitatorForServer);
+resourceServer.register(NETWORK, new ExactEvmScheme());
 
 app.use(
   paymentMiddleware(
@@ -59,7 +92,6 @@ app.use(
   ),
 );
 
-// ---------- 免费健康检查 ----------
 app.get("/health", (_req, res) => {
   res.json({ ok: true, network: NETWORK, payTo: PAY_TO, service: "SignalWorks" });
 });
