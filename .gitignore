@@ -4,3 +4,4 @@ tunnel.log
 server.pid
 *.output
 .asp-assets/
+testnet-burner.key
